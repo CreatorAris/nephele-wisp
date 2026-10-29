@@ -267,6 +267,7 @@ are READ-ONLY namespaces — no DOM mutation, no form fills (writes stay in
 | `reference.extract_resources` | neph → ext | harvest a page's images as small thumbnails (full URL kept) |
 | `reference.fetch_full` | neph → ext | fetch picked full-res images, stream bytes via HTTP ingest |
 | `reference.harvest_board` | neph → ext | walk ONE board (Pinterest 采集板 / 花瓣画板) to its bottom, metadata only |
+| `reference.discover_board_tree` | neph → ext | enumerate a profile's boards and sections, preserving their parent IDs |
 | `reference.board_progress` | ext → neph | item batches streamed during a board harvest |
 | `reference.board_stop` | neph → ext | cooperative cancel for a running board harvest |
 | `browser.read_page` | neph → ext | navigate any URL + extract page content |
@@ -282,6 +283,34 @@ reason? }], ok_count, total }` — the bytes themselves travel over HTTP, not
 the NM frame.
 
 #### `reference.harvest_board`
+
+Hierarchical imports additionally send `api_target: {id, kind, title,
+expected_count}` and `api_only: true`. `kind` is `board` or `section`;
+Pinterest IDs must be numeric. API failures retain streamed metadata but do
+not fall back to a grid whose membership cannot be established. Pinterest
+progress events may contain `member_ids` (including Pins without supported
+images); the final response includes `membership_count`. These IDs describe
+membership, separately from the downloadable `items` and `total` counts.
+
+#### `reference.discover_board_tree`
+
+Input: `{url, harvest_id, target_kind: "profile"|"board"|"section"}`.
+Cancellation uses `reference.board_stop` with the same handle. No DOM fallback.
+Streams `reference.board_progress {harvest_id, nodes, total, board_title}`.
+Each node is an upsert by `key` with `{key, id, site, kind, parent_key, title,
+url, expected_count, section_count, children_complete, error,
+expected_board_count?, available_board_count?}`.
+`key` is `site:kind:id`; the root has an empty parent. Metadata is streamed
+in small events rather than one Native Messaging response.
+Final response: `{tree_version: 1, root_key, total, complete, stopped_by}`.
+An interrupted subtree retains `children_complete: false`; successful siblings
+may still be imported. All Pins/story profile tiles are not boards. Unknown
+request errors from older extensions require an extension update, never a
+silent flattening fallback. Collection imports checkpoint source-ID/folder
+mapping and saved library item IDs desktop-side; repeating a URL re-enumerates
+membership and retries missing files.
+
+#### Single-node harvest details
 
 Whole-board harvest, as distinct from the fixed-cap search scrapes above: the
 desktop names one board and the extension walks it to the bottom, however many
@@ -313,9 +342,34 @@ Items come back as `reference.board_progress` **events** in batches of ≤40 —
 board_title }` — never as bytes, so an unbounded board stays far under the
 1 MB frame cap. Events and the response ride the same ordered socket, so by
 the time the response lands the desktop already holds every batch. The
-response itself is `{ harvest_id, board_title, final_url, total, stopped_by }`
+response itself is `{ harvest_id, board_title, final_url, total, stopped_by, expected_count? }`
 where `stopped_by` ∈ `bottom | stop_marker | navigated_away | cancelled |
-max_items | ceiling | time_limit`.
+max_items | ceiling | time_limit | api_end`.
+
+Pinterest section URLs (`/<user>/<board>/<section>/`) use BoardSectionResource
+and BoardSectionPinsResource; root boards include section pins. `expected_count`
+is the site's advisory pin count, when available. It can exceed the number of
+images the site's API exposes and must not be treated as a successful download
+count. API feeds fall back to the DOM after ordinary API errors. Screenshot
+frame pumping is bounded separately from page reads: a stalled screenshot alone
+does not prove that the page stopped responding.
+
+`reference.fetch_full` bounds each item (including response body and local
+ingest) to 55 seconds. Upgraded candidates reserve time for the original URL.
+Failed results include a stage-specific `reason` and an HTTP `status` when
+available. The desktop claims ingest tokens after the batch has completed;
+four-item harvest batches use a 260-second RPC budget within the token's
+five-minute lifetime. Cancellation with no downloaded images is a cancellation,
+not a download failure. Discovery errors after streaming items preserve those
+items for partial download and import.
+
+An item may provide `fallback_candidates` (at most two URLs) separately from
+its full-resolution `candidates`. These are tried only after the original
+and its full-resolution candidates fail. A successful lower-resolution
+fallback returns `preview_fallback: true` and `upgraded: false`. Harvest callers
+must show the HD-fallback count and persist a note on the imported item, rather
+than describing that file as the original. Huaban 429/567 responses receive
+one bounded retry before trying the next candidate.
 
 Selectors live desktop-side (`core/browser/board_rules.py`) exactly like
 `fetch_full`'s `candidates`: a site DOM change ships in a desktop self-update

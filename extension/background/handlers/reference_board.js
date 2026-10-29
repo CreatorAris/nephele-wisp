@@ -117,7 +117,8 @@ function pageCollect(imageSel, linkSel, boxSel, excludeSel, ignoreAlt) {
         let pinId = '';
         const idm = pageUrl.match(/\/(?:pin|pins)\/(\d+)/);
         if (idm) pinId = idm[1];
-        if (!pinId && box) pinId = box.getAttribute('data-pin-id') || box.getAttribute('data-grid-item') || '';
+        if (!pinId && box) pinId = box.getAttribute('data-pin-id') || '';
+        if (location.hostname.includes('pinterest.') && !/^\d+$/.test(pinId)) continue;
 
         let alt = '';
         if (!ignoreAlt) {
@@ -181,7 +182,40 @@ function pageApiFetch(slot, url, headers, kind) {
         })
         .then((j) => {
             const out = { st: 'done', items: [], cursor: '', done: false };
-            if (kind === 'huaban_v3') {
+            if (kind === 'pinterest_tree' || kind === 'huaban_tree') {
+                const compact = (v) => {
+                    let id = v.id || v.board_id || v.section_id || v.user_id || '';
+                    if (!id && v.node_id) {
+                        try { id = atob(v.node_id).split(':').slice(1).join(':'); } catch (_) {}
+                    }
+                    return { id: String(id), type: v.type || '', title: String(v.title || v.name || v.full_name || v.username || ''),
+                        url: v.url || '', slug: v.slug || '', username: v.username || v.urlname || '',
+                        expected_count: Number(v.pin_count || 0), section_count: Number(v.section_count || 0),
+                        board_count: Number(v.board_count || 0) };
+                };
+                if (kind === 'pinterest_tree') {
+                    const rr = j.resource_response || {};
+                    if (rr.error || (rr.status && rr.status !== 'success')) throw new Error(rr.message || 'Pinterest API failed');
+                    const data = rr.data;
+                    const entries = Array.isArray(data) ? data : data?.results;
+                    if (Array.isArray(entries)) out.entries = entries.map(compact);
+                    else if (data && typeof data === 'object') out.node = compact(data);
+                    else throw new Error('Pinterest tree: missing data');
+                    const bookmark = rr.bookmark ?? j.resource?.options?.bookmarks?.[0];
+                    out.cursor = bookmark && bookmark !== '-end-' ? String(bookmark) : '';
+                    out.done = !out.cursor;
+                } else {
+                    if (j.err || j.error) throw new Error('Huaban tree request failed');
+                    if (j.user) out.owner = compact(j.user);
+                    if (j.board) out.node = compact(j.board);
+                    if (Array.isArray(j.boards)) {
+                        out.entries = j.boards.map(compact);
+                        out.cursor = out.entries.length ? out.entries[out.entries.length - 1].id : '';
+                        out.done = !out.entries.length;
+                    } else if (j.board || Array.isArray(j.pins)) out.done = true;
+                    else throw new Error('Huaban tree: missing boards');
+                }
+            } else if (kind === 'huaban_v3') {
                 const pins = (j && j.pins) || [];
                 for (const p of pins) {
                     const f = p.file || {};
@@ -205,29 +239,43 @@ function pageApiFetch(slot, url, headers, kind) {
                 out.done = !pins.length || !out.cursor;
             } else if (kind === 'pinterest_board_feed') {
                 const rr = (j && j.resource_response) || {};
-                const data = Array.isArray(rr.data) ? rr.data : [];
+                if (rr.error || (rr.status && rr.status !== 'success')) throw new Error(rr.message || 'Pinterest API failed');
+                const data = Array.isArray(rr.data) ? rr.data : rr.data?.results;
+                if (!Array.isArray(data)) throw new Error('Pinterest feed: missing pin list');
+                out.member_ids = [];
                 for (const it of data) {
                     const orig = it && it.images && it.images.orig;
-                    if (!orig || !orig.url || !it.id) continue;
+                    if (!it || !it.id || !(it.images || it.type === 'pin' || it.type === 'story_pin')) continue;
+                    let pinId = String(it.id);
+                    if (!/^\d+$/.test(pinId) && it.node_id) {
+                        try {
+                            const node = atob(it.node_id);
+                            if (/^Pin:\d+$/.test(node)) pinId = node.slice(4);
+                        } catch (_) {}
+                    }
+                    out.member_ids.push(pinId);
+                    if (!orig || !orig.url) continue;
                     out.items.push({
                         url: orig.url,
-                        page_url: 'https://www.pinterest.com/pin/' + it.id + '/',
-                        pin_id: String(it.id),
+                        page_url: 'https://www.pinterest.com/pin/' + encodeURIComponent(pinId) + '/',
+                        pin_id: pinId,
                         alt: String(it.grid_title || it.description || '').trim().slice(0, 120),
                         width: orig.width || 0,
                         height: orig.height || 0,
                     });
                 }
-                const bm = rr.bookmark && rr.bookmark !== '-end-' ? String(rr.bookmark) : '';
+                const rawBookmark = rr.bookmark ?? j.resource?.options?.bookmarks?.[0];
+                const bm = rawBookmark && rawBookmark !== '-end-' ? String(rawBookmark) : '';
                 out.cursor = bm;
                 out.done = !data.length || !bm;
-            } else if (kind === 'pinterest_board_resource') {
-                const node = j && j.resource_response && j.resource_response.data
-                    && j.resource_response.data.node_id;
-                if (!node) throw new Error('BoardResource: no node_id');
-                const decoded = atob(String(node));           // "Board:<id>"
-                out.board_id = decoded.split(':')[1] || '';
-                if (!out.board_id) throw new Error('BoardResource: bad node_id ' + decoded);
+            } else if (kind === 'pinterest_board_resource' || kind === 'pinterest_section_resource') {
+                const data = j?.resource_response?.data;
+                const expected = kind === 'pinterest_section_resource' ? 'BoardSection' : 'Board';
+                const node = data?.node_id ? atob(String(data.node_id)) : '';
+                out.board_id = String(data?.id || (node.startsWith(expected + ':') ? node.split(':')[1] : '') || '');
+                if (!/^\d+$/.test(out.board_id)) throw new Error(expected + ': missing id');
+                out.title = data.title || data.name || '';
+                out.expected_count = Number(data.pin_count) || 0;
                 out.done = true;
             } else {
                 throw new Error('unknown api kind: ' + kind);
@@ -237,6 +285,172 @@ function pageApiFetch(slot, url, headers, kind) {
         .catch((e) => { window[slot] = { st: 'err', msg: String((e && e.message) || e) }; });
 }
 
+/** Discover API hierarchy only; a DOM fallback cannot prove parentage. */
+export async function discoverBoardTree(payload, emit) {
+    const harvestId = String(payload?.harvest_id || '');
+    const url = new URL(String(payload?.url || ''));
+    const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    const site = /^(?:(?:www|[a-z]{2})\.)?pinterest\.(com|jp|ca|de|fr|es|it|at|ch|co\.uk|com\.au|co\.kr|co\.nz|com\.mx|com\.br)$/.test(url.hostname)
+        ? 'pinterest' : /^(www\.)?huaban\.com$/.test(url.hostname) ? 'huaban' : '';
+    if (!harvestId || !site || !['http:', 'https:'].includes(url.protocol)
+        || url.username || url.password || url.port || !parts.length
+        || parts.some(p => p.includes('/') || p === '.' || p === '..')) {
+        throw Object.assign(new Error('Invalid collection URL'), { code: 'INVALID_PAYLOAD' });
+    }
+    const kind = payload.target_kind;
+    if (!['profile', 'board', 'section'].includes(kind)
+        || (site === 'huaban' && kind === 'section')) {
+        throw Object.assign(new Error('Invalid collection kind'), { code: 'INVALID_PAYLOAD' });
+    }
+    _active.add(harvestId);
+    const nodes = new Map();
+    let rootKey = '';
+    let complete = true;
+    let stop = 'api_end';
+    const started = Date.now();
+    const check = () => {
+        if (_cancelled.has(harvestId)) throw Object.assign(new Error('cancelled'), { stop: 'cancelled' });
+        if (Date.now() - started > MAX_RUN_MS) throw Object.assign(new Error('time_limit'), { stop: 'time_limit' });
+        if (nodes.size >= 20000) throw Object.assign(new Error('ceiling'), { stop: 'ceiling' });
+    };
+    const publish = (node) => {
+        nodes.set(node.key, node);
+        emit('reference.board_progress', { harvest_id: harvestId, nodes: [node], total: nodes.size,
+            board_title: nodes.get(rootKey)?.title || node.title });
+        return node;
+    };
+    const makeNode = (data, nodeKind, parentKey, nodeUrl) => {
+        if (!data.id) throw new Error('Collection node has no stable ID');
+        const targetUrl = new URL(nodeUrl, url.origin);
+        if (targetUrl.origin !== url.origin) throw new Error('Collection node left source site');
+        return { key: `${site}:${nodeKind}:${data.id}`, id: data.id, site, kind: nodeKind,
+            parent_key: parentKey, title: data.title || data.id, url: targetUrl.href,
+            expected_count: data.expected_count, section_count: data.section_count || 0,
+            children_complete: nodeKind === 'section' || site === 'huaban' && nodeKind === 'board', error: '' };
+    };
+    try {
+        await withCdpTab(url.href, async (session) => {
+            check();
+            await session.navigate(url.href, { timeoutMs: 30000 });
+            const appVersion = site === 'pinterest' ? await _withCdpTimeout('tree version', CDP_OP_TIMEOUT_MS,
+                session.evaluateFn(() => document.documentElement.outerHTML.match(/"appVersion"\s*:\s*"([^"]+)"/)?.[1] || '')) : '';
+            const headers = site === 'pinterest' ? {
+                Accept: 'application/json, text/javascript, */*, q=0.01', 'X-Requested-With': 'XMLHttpRequest',
+                'X-Pinterest-AppState': 'active', 'X-Pinterest-Source-Url': url.pathname,
+                'X-Pinterest-PWS-Handler': 'www/[username]/index.js',
+                ...(appVersion ? { 'X-APP-VERSION': appVersion } : {}),
+            } : { Accept: 'application/json' };
+            const pinRequest = (resource, options) => _fetchApiPage(session,
+                `${url.origin}/resource/${resource}Resource/get/?source_url=${encodeURIComponent(url.pathname)}`
+                + `&data=${encodeURIComponent(JSON.stringify({ options, context: {} }))}`, headers, 'pinterest_tree');
+            const paginate = async (fetch, consume) => {
+                let cursor = '';
+                const seen = new Set();
+                while (true) {
+                    check();
+                    const page = await fetch(cursor);
+                    if (!Array.isArray(page.entries)) throw new Error('Missing collection list');
+                    consume(page.entries, page);
+                    if (page.done) return;
+                    if (!page.cursor || seen.has(page.cursor)) throw new Error('Collection cursor did not advance');
+                    seen.add(page.cursor);
+                    cursor = page.cursor;
+                    await sleep(API_PAGE_PAUSE_MS);
+                }
+            };
+            const boards = [];
+            if (kind === 'profile') {
+                let root;
+                if (site === 'pinterest') {
+                    const profile = await pinRequest('User', { username: parts[0], field_set_key: 'profile' });
+                    root = makeNode(profile.node, 'profile', '', url.href);
+                    rootKey = root.key;
+                    publish(root);
+                    await paginate(cursor => pinRequest('Boards', {
+                        username: parts[0], sort: 'last_pinned_to', field_set_key: 'profile_grid_item',
+                        filter_stories: false, include_archived: true, page_size: 25,
+                        ...(cursor ? { bookmarks: [cursor] } : {}),
+                    }), entries => {
+                        for (const entry of entries) {
+                            if (entry.type !== 'board' || !entry.url) continue;
+                            const node = makeNode(entry, 'board', root.key, entry.url);
+                            if (!nodes.has(node.key)) boards.push(publish(node));
+                        }
+                    });
+                    root.expected_board_count = profile.node.board_count;
+                    root.available_board_count = boards.length;
+                } else {
+                    await paginate(cursor => _fetchApiPage(session,
+                        `${url.origin}/v3/${encodeURIComponent(parts[0])}/boards?limit=100&joined=1&urlname=${encodeURIComponent(parts[0])}`
+                        + (cursor ? `&max=${encodeURIComponent(cursor)}` : ''), headers, 'huaban_tree'), (entries, page) => {
+                        if (!root) {
+                            root = makeNode(page.owner || { id: parts[0], title: parts[0] }, 'profile', '', url.href);
+                            rootKey = root.key;
+                            publish(root);
+                        }
+                        for (const entry of entries) {
+                            if (!/^\d+$/.test(entry.id)) continue;
+                            const node = makeNode(entry, 'board', root.key, `/boards/${entry.id}`);
+                            if (!nodes.has(node.key)) boards.push(publish(node));
+                        }
+                    });
+                }
+                root.children_complete = true;
+                publish(root);
+            } else if (site === 'pinterest') {
+                const data = await pinRequest(kind === 'section' ? 'BoardSection' : 'Board', kind === 'section'
+                    ? { username: parts[0], board_slug: parts[1], section_slug: parts[2] }
+                    : { username: parts[0], slug: parts[1], field_set_key: 'detailed' });
+                const node = makeNode(data.node, kind, '', url.href);
+                rootKey = node.key;
+                publish(node);
+                if (kind === 'board') boards.push(node);
+            } else {
+                const data = await _fetchApiPage(session, `${url.origin}/v3/boards/${parts[1]}/pins?limit=1&fields=pins:PIN|board:BOARD_DETAIL|check`, headers, 'huaban_tree');
+                const title = data.node?.title || await _withCdpTimeout('board title', CDP_OP_TIMEOUT_MS,
+                    session.evaluateFn(() => document.querySelector('h1')?.innerText || document.title || ''));
+                const node = makeNode(data.node || { id: parts[1], title }, 'board', '', url.href);
+                rootKey = node.key;
+                publish(node);
+            }
+            if (site === 'pinterest') for (const board of boards) {
+                check();
+                try {
+                    const sectionKeys = new Set();
+                    await paginate(cursor => pinRequest('BoardSections', { board_id: board.id,
+                        ...(cursor ? { bookmarks: [cursor] } : {}) }), entries => {
+                        for (const entry of entries) {
+                            if (!/^\d+$/.test(entry.id)) continue;
+                            const sectionUrl = entry.url || `${board.url.replace(/\/$/, '')}/${encodeURIComponent(entry.slug || entry.title)}/`;
+                            const node = makeNode(entry, 'section', board.key, sectionUrl);
+                            sectionKeys.add(node.key);
+                            publish(node);
+                        }
+                    });
+                    if (sectionKeys.size < board.section_count) throw new Error('站点返回的分区数量少于标注数量');
+                    board.children_complete = true;
+                } catch (e) {
+                    if (e.stop || e.stuck) throw e;
+                    complete = false;
+                    board.error = String(e.message);
+                }
+                publish(board);
+            }
+        }, { keepTab: false, active: false, blankFirst: true });
+    } catch (e) {
+        complete = false;
+        stop = e.stop || (e.stuck ? 'tab_stalled' : 'error');
+        if (!rootKey) throw e;
+        const root = nodes.get(rootKey);
+        root.error = String(e.message);
+        publish(root);
+    } finally {
+        _active.delete(harvestId);
+        _cancelled.delete(harvestId);
+    }
+    return { root_key: rootKey, total: nodes.size, complete, stopped_by: stop, tree_version: 1 };
+}
+
 /* CDP sends have no timeout of their own, and a tab parked by the
  * browser's memory saver / tab discard never runs its callbacks — an
  * unguarded await there hangs the whole harvest forever (observed
@@ -244,17 +458,31 @@ function pageApiFetch(slot, url, headers, kind) {
  * Errors carry .stuck so the caller knows the TAB is dead, not the API:
  * falling back to the scroll walk on the same tab would hang the same
  * way, so stuck errors must fail the harvest instead. */
-function _withCdpTimeout(tag, ms, promise) {
-    return Promise.race([
-        promise,
-        new Promise((_, reject) => setTimeout(() => {
+async function _withCdpTimeout(tag, ms, promise) {
+    let timer;
+    try {
+        return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => {
             const err = new Error(`CDP_STUCK: ${tag} did not return in ${ms}ms`);
             err.stuck = true;
             reject(err);
-        }, ms)),
-    ]);
+        }, ms); })]);
+    } finally { clearTimeout(timer); }
 }
 const CDP_OP_TIMEOUT_MS = 15_000;
+const _pumps = new WeakMap();
+
+async function pumpBoardFrame(session) {
+    // A screenshot may hang while synchronous page reads still work.
+    let pending = _pumps.get(session);
+    if (!pending) {
+        pending = Promise.resolve().then(() => session.pumpFrame()).catch(() => {});
+        _pumps.set(session, pending);
+        pending.finally(() => { if (_pumps.get(session) === pending) _pumps.delete(session); });
+    }
+    let timer;
+    try { await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 500); })]); }
+    finally { clearTimeout(timer); }
+}
 
 /* Kick one in-page API fetch and poll it out. Throws on page error or
  * timeout — callers treat a non-stuck throw as "fall back to the scroll
@@ -265,9 +493,6 @@ async function _fetchApiPage(session, url, headers, kind) {
         session.evaluateFn(pageApiFetch, [slot, url, headers, kind]));
     const deadline = Date.now() + API_PAGE_FETCH_TIMEOUT_MS;
     while (Date.now() < deadline) {
-        await _withCdpTimeout('api pump', CDP_OP_TIMEOUT_MS,
-            session.pumpFrame()).catch((e) => { if (e && e.stuck) throw e; });
-        await sleep(300);
         const out = await _withCdpTimeout('api poll', CDP_OP_TIMEOUT_MS,
             session.evaluateFn((s) => {
                 const v = window[s];
@@ -276,6 +501,8 @@ async function _fetchApiPage(session, url, headers, kind) {
             }, [slot]));
         if (out && out.st === 'done') return out;
         if (out && out.st === 'err') throw new Error(`api page: ${out.msg}`);
+        await pumpBoardFrame(session);
+        await sleep(300);
     }
     throw new Error('api page: fetch timed out');
 }
@@ -283,7 +510,7 @@ async function _fetchApiPage(session, url, headers, kind) {
 /* Walks the feed API to the board's end. `sink(items)` de-dupes/emits and
  * returns false once the cap is hit. Returns the stop reason; throws to
  * request fallback to the scroll walk. */
-async function apiWalk(session, rules, startUrl, { sink, isCancelled, deadlineAt }) {
+async function apiWalk(session, rules, startUrl, { sink, isCancelled, deadlineAt, setTitle, target }) {
     const kind = rules.api.kind;
     const pageSize = Math.min(200, Math.max(20, parseInt(rules.api.page_size, 10) || 100));
     const origin = new URL(startUrl).origin;
@@ -300,7 +527,8 @@ async function apiWalk(session, rules, startUrl, { sink, isCancelled, deadlineAt
     } else if (kind === 'pinterest_board_feed') {
         const segs = new URL(startUrl).pathname.split('/').filter(Boolean);
         if (segs.length < 2) throw new Error('api: not a pinterest board url');
-        const sourceUrl = `/${segs[0]}/${segs[1]}/`;
+        const isSection = segs.length >= 3;
+        const sourceUrl = '/' + segs.slice(0, isSection ? 3 : 2).join('/') + '/';
         // The PWS front rejects bare XHRs; the recipe below matches what the
         // page's own client sends (sniffed 2026-08-23). appVersion comes from
         // the page HTML and changes per deploy — omitting it 403s.
@@ -315,32 +543,43 @@ async function apiWalk(session, rules, startUrl, { sink, isCancelled, deadlineAt
             'X-Requested-With': 'XMLHttpRequest',
             'X-Pinterest-AppState': 'active',
             'X-Pinterest-Source-Url': sourceUrl,
-            'X-Pinterest-PWS-Handler': 'www/[username]/[slug].js',
+            'X-Pinterest-PWS-Handler': isSection ? 'www/[username]/[slug]/[section_slug].js' : 'www/[username]/[slug].js',
         };
         if (appVersion) headers['X-APP-VERSION'] = appVersion;
         const brData = JSON.stringify({
-            options: { username: segs[0], slug: segs[1], field_set_key: 'detailed' },
+            options: isSection
+                ? { username: decodeURIComponent(segs[0]), board_slug: decodeURIComponent(segs[1]), section_slug: decodeURIComponent(segs[2]) }
+                : { username: decodeURIComponent(segs[0]), slug: decodeURIComponent(segs[1]), field_set_key: 'detailed' },
             context: {},
         });
-        const brUrl = `${origin}/resource/BoardResource/get/?source_url=`
+        const brUrl = `${origin}/resource/${isSection ? 'BoardSectionResource' : 'BoardResource'}/get/?source_url=`
             + `${encodeURIComponent(sourceUrl)}&data=${encodeURIComponent(brData)}`;
-        const br = await _fetchApiPage(session, brUrl, headers, 'pinterest_board_resource');
+        if (target && (!/^\d+$/.test(String(target.id)) || target.kind !== (isSection ? 'section' : 'board'))) {
+            throw new Error('Invalid board API target');
+        }
+        const br = target ? { board_id: target.id, title: target.title, expected_count: target.expected_count }
+            : await _fetchApiPage(session, brUrl, headers, isSection ? 'pinterest_section_resource' : 'pinterest_board_resource');
         const boardId = br.board_id;
+        setTitle(br.title, br.expected_count);
         buildUrl = (cursor) => {
             const options = {
                 board_id: boardId,
                 board_url: sourceUrl,
                 currentFilter: -1,
                 field_set_key: 'react_grid_pin',
-                filter_section_pins: true,
+                filter_section_pins: false,
                 sort: 'default',
                 layout: 'default',
                 page_size: pageSize,
                 redux_normalize_feed: true,
             };
+            if (isSection) {
+                for (const key of Object.keys(options)) delete options[key];
+                Object.assign(options, { section_id: boardId, page_size: Math.min(50, pageSize) });
+            }
             if (cursor) options.bookmarks = [cursor];
             const data = JSON.stringify({ options, context: {} });
-            return `${origin}/resource/BoardFeedResource/get/?source_url=`
+            return `${origin}/resource/${isSection ? 'BoardSectionPinsResource' : 'BoardFeedResource'}/get/?source_url=`
                 + `${encodeURIComponent(sourceUrl)}&data=${encodeURIComponent(data)}`;
         };
     } else {
@@ -352,8 +591,9 @@ async function apiWalk(session, rules, startUrl, { sink, isCancelled, deadlineAt
         if (isCancelled()) return 'cancelled';
         if (Date.now() > deadlineAt) return 'time_limit';
         const page = await _fetchApiPage(session, buildUrl(cursor), headers, kind);
-        if (page.items.length && !sink(page.items)) return 'max_items';
+        if ((page.items.length || page.member_ids?.length) && !sink(page.items, page.member_ids || [])) return 'max_items';
         if (page.done) return 'api_end';
+        if (!page.cursor || page.cursor === cursor) throw new Error('api: pagination cursor did not advance');
         cursor = page.cursor;
         await sleep(API_PAGE_PAUSE_MS + Math.floor(Math.random() * 150));
     }
@@ -384,30 +624,11 @@ export async function harvestBoard(payload, emit) {
     _active.add(harvestId);
     try {
         return await withCdpTab(url, async (session) => {
-            // 1. Wait for the board's own grid. A board that never renders is
-            //    reported as DOM_NOT_FOUND with the page title attached — the
-            //    branch a login wall or a selector drift lands in, and the
-            //    title is what tells those two apart afterwards.
-            try {
-                await session.waitForAnySelector([rules.image], {
-                    timeoutMs: DEFAULT_GRID_TIMEOUT_MS,
-                    pollMs: 400,
-                    framePump: true,
-                });
-            } catch (_) {
-                const finalUrl = await session.getUrl();
-                let title = '';
-                try { title = await session.evaluateFn(() => document.title || ''); } catch (_) { /* mid-nav */ }
-                const err = new Error(
-                    `DOM_NOT_FOUND: board grid never rendered (title=${JSON.stringify(title)})`,
-                );
-                err.code = 'DOM_NOT_FOUND';
-                err.data = { final_url: finalUrl, page_title: title };
-                throw err;
-            }
+            await session.navigate(url, { timeoutMs: 30000 });
 
-            const boardTitle = await session.evaluateFn((titleSel) => {
-                const el = titleSel ? document.querySelector(titleSel) : null;
+            let boardTitle = await session.evaluateFn((titleSel) => {
+                const matches = titleSel ? document.querySelectorAll(titleSel) : [];
+                const el = matches[matches.length - 1];
                 const t = (el && el.innerText || '').trim();
                 return t || (document.title || '').trim();
             }, [rules.title || 'h1']);
@@ -415,8 +636,10 @@ export async function harvestBoard(payload, emit) {
             const startUrl = await session.getUrl();
             const startedAt = Date.now();
             const seen = new Set();
+            const members = new Set();
             let pending = [];
             let total = 0;
+            let expectedCount = 0;
             let lastNewAt = Date.now();
             let stoppedBy = '';
 
@@ -441,7 +664,12 @@ export async function harvestBoard(payload, emit) {
                 const apiMax = rawMax
                     || Math.max(0, parseInt(rules.api.ceiling, 10) || 0)
                     || API_CEILING;
-                const sink = (items) => {
+                const sink = (items, memberIds) => {
+                    const freshMembers = memberIds.filter(id => !members.has(id));
+                    freshMembers.forEach(id => members.add(id));
+                    if (freshMembers.length) emit('reference.board_progress', {
+                        harvest_id: harvestId, items: [], member_ids: freshMembers, board_title: boardTitle,
+                    });
                     for (const item of items) {
                         const key = item.pin_id || item.url;
                         if (seen.has(key)) continue;
@@ -458,6 +686,8 @@ export async function harvestBoard(payload, emit) {
                         sink,
                         isCancelled: () => _cancelled.has(harvestId),
                         deadlineAt: startedAt + MAX_RUN_MS,
+                        setTitle: (title, count) => { if (title) boardTitle = title; expectedCount = count; },
+                        target: payload.api_target,
                     });
                     flush(true);
                     return {
@@ -465,9 +695,13 @@ export async function harvestBoard(payload, emit) {
                         board_title: boardTitle,
                         final_url: await session.getUrl().catch(() => startUrl),
                         total,
+                        expected_count: expectedCount,
+                        membership_count: members.size,
                         stopped_by: apiStop === 'max_items' && !rawMax ? 'ceiling' : apiStop,
                     };
                 } catch (e) {
+                    flush(true);
+                    if (payload.api_only && !(e && e.stuck)) throw e;
                     if (e && e.stuck) {
                         // The tab itself stopped answering CDP (memory-saver
                         // park / discard). The scroll walk would hang on the
@@ -483,6 +717,16 @@ export async function harvestBoard(payload, emit) {
                 }
             }
 
+            const gridDeadline = Date.now() + DEFAULT_GRID_TIMEOUT_MS;
+            while (true) {
+                if (_cancelled.has(harvestId)) { stoppedBy = 'cancelled'; break; }
+                const ready = await _withCdpTimeout('grid poll', CDP_OP_TIMEOUT_MS,
+                    session.evaluateFn(sel => !!document.querySelector(sel), [rules.image]));
+                if (ready) break;
+                if (Date.now() >= gridDeadline) throw Object.assign(new Error('DOM_NOT_FOUND: board grid never rendered'), { code: 'DOM_NOT_FOUND' });
+                await pumpBoardFrame(session);
+                await sleep(400);
+            }
             while (!stoppedBy) {
                 if (_cancelled.has(harvestId)) { stoppedBy = 'cancelled'; break; }
 
@@ -568,7 +812,7 @@ export async function harvestBoard(payload, emit) {
                 }
                 // Lazy-load fires on painted frames only; background tabs need
                 // the pump or every round collects the same rows.
-                await session.pumpFrame().catch(() => {});
+                await pumpBoardFrame(session);
                 await sleep(ROUND_PAUSE_MS + Math.floor(Math.random() * 250));
             }
 
@@ -580,7 +824,7 @@ export async function harvestBoard(payload, emit) {
                 total,
                 stopped_by: stoppedBy || 'bottom',
             };
-        }, { keepTab: false, active: false });
+        }, { keepTab: false, active: false, blankFirst: true });
     } finally {
         _active.delete(harvestId);
         _cancelled.delete(harvestId);

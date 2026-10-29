@@ -36,7 +36,7 @@ import { fetchArtstationReferences } from './handlers/reference_artstation.js';
 import { fetchHuabanReferences } from './handlers/reference_huaban.js';
 import { extractPageResources, fetchFullImages } from './handlers/reference_resources.js';
 import { closeAllReferenceSessions } from './handlers/reference_sessions.js';
-import { harvestBoard, stopBoardHarvest } from './handlers/reference_board.js';
+import { harvestBoard, stopBoardHarvest, discoverBoardTree } from './handlers/reference_board.js';
 import { readPage, interactPage } from './handlers/browser_read.js';
 import { capturePage } from './handlers/browser_capture.js';
 import { installClipSurfaces } from './clip.js';
@@ -296,6 +296,12 @@ function routeRequest(msg) {
             // channel — breaks the NM 1 MB cap. Paired with the thumbnails
             // reference.extract_resources now returns.
             dispatchAsync(msg, fetchFullImages);
+            return;
+
+        case 'reference.discover_board_tree':
+            dispatchAsync(msg, (p) => discoverBoardTree(p, (type, payload) => send(
+                envelope('event', type, payload),
+            )));
             return;
 
         case 'reference.harvest_board':
