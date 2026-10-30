@@ -268,6 +268,16 @@ function pageApiFetch(slot, url, headers, kind) {
                 const bm = rawBookmark && rawBookmark !== '-end-' ? String(rawBookmark) : '';
                 out.cursor = bm;
                 out.done = !data.length || !bm;
+            } else if (kind === 'pinterest_pin_membership') {
+                const rr = j?.resource_response || {};
+                if (rr.error || (rr.status && rr.status !== 'success')) throw new Error('Pinterest pin lookup failed');
+                const pin = rr.data;
+                if (!pin || !/^\d+$/.test(String(pin.id)) || !/^\d+$/.test(String(pin.board?.id))) {
+                    throw new Error('Pinterest pin has no stable membership');
+                }
+                out.pin_id = String(pin.id);
+                out.board_direct_id = pin.section === null ? String(pin.board.id) : '';
+                out.done = true;
             } else if (kind === 'pinterest_board_resource' || kind === 'pinterest_section_resource') {
                 const data = j?.resource_response?.data;
                 const expected = kind === 'pinterest_section_resource' ? 'BoardSection' : 'Board';
@@ -378,6 +388,21 @@ export async function discoverBoardTree(payload, emit) {
                         }
                     });
                     root.expected_board_count = profile.node.board_count;
+                    if (payload.include_quick_saves === true && boards.length < root.expected_board_count) {
+                        // Pinterest omits the public Quick saves system board from BoardsResource.
+                        try {
+                            const quick = await pinRequest('Board', {
+                                username: parts[0], slug: '_quick_saves', field_set_key: 'detailed',
+                            });
+                            if (quick.node?.type !== 'board' || !quick.node.url) throw new Error('Quick saves board unavailable');
+                            const node = makeNode(quick.node, 'board', root.key, quick.node.url);
+                            if (!nodes.has(node.key)) boards.push(publish(node));
+                        } catch (e) {
+                            if (e.stop || e.stuck) throw e;
+                            complete = false;
+                            root.error = String(e.message);
+                        }
+                    }
                     root.available_board_count = boards.length;
                 } else {
                     await paginate(cursor => _fetchApiPage(session,
@@ -395,7 +420,7 @@ export async function discoverBoardTree(payload, emit) {
                         }
                     });
                 }
-                root.children_complete = true;
+                root.children_complete = !root.error;
                 publish(root);
             } else if (site === 'pinterest') {
                 const data = await pinRequest(kind === 'section' ? 'BoardSection' : 'Board', kind === 'section'
@@ -517,6 +542,7 @@ async function apiWalk(session, rules, startUrl, { sink, isCancelled, deadlineAt
 
     let buildUrl;
     let headers;
+    let verifyDirect;
     if (kind === 'huaban_v3') {
         const m = new URL(startUrl).pathname.match(/^\/boards\/(\d+)/);
         if (!m) throw new Error('api: not a huaban board url');
@@ -561,13 +587,28 @@ async function apiWalk(session, rules, startUrl, { sink, isCancelled, deadlineAt
             : await _fetchApiPage(session, brUrl, headers, isSection ? 'pinterest_section_resource' : 'pinterest_board_resource');
         const boardId = br.board_id;
         setTitle(br.title, br.expected_count);
+        if (!isSection && target?.direct_only === true) {
+            verifyDirect = async (item) => {
+                if (!/^\d+$/.test(item.pin_id)) return;
+                const data = JSON.stringify({ options: { id: item.pin_id, field_set_key: 'detailed' }, context: {} });
+                const pinUrl = `${origin}/resource/PinResource/get/?source_url=${encodeURIComponent(sourceUrl)}`
+                    + `&data=${encodeURIComponent(data)}`;
+                try {
+                    const pin = await _fetchApiPage(session, pinUrl, headers, 'pinterest_pin_membership');
+                    if (pin.pin_id === item.pin_id && pin.board_direct_id === boardId) item.board_direct_id = boardId;
+                } catch (e) {
+                    if (e?.stuck) throw e;
+                    // Leave this item unverified; other direct pins can still be saved.
+                }
+            };
+        }
         buildUrl = (cursor) => {
             const options = {
                 board_id: boardId,
                 board_url: sourceUrl,
                 currentFilter: -1,
                 field_set_key: 'react_grid_pin',
-                filter_section_pins: false,
+                filter_section_pins: !!verifyDirect,
                 sort: 'default',
                 layout: 'default',
                 page_size: pageSize,
@@ -591,6 +632,11 @@ async function apiWalk(session, rules, startUrl, { sink, isCancelled, deadlineAt
         if (isCancelled()) return 'cancelled';
         if (Date.now() > deadlineAt) return 'time_limit';
         const page = await _fetchApiPage(session, buildUrl(cursor), headers, kind);
+        if (verifyDirect) for (const item of page.items) {
+            if (isCancelled()) return 'cancelled';
+            if (Date.now() > deadlineAt) return 'time_limit';
+            await verifyDirect(item);
+        }
         if ((page.items.length || page.member_ids?.length) && !sink(page.items, page.member_ids || [])) return 'max_items';
         if (page.done) return 'api_end';
         if (!page.cursor || page.cursor === cursor) throw new Error('api: pagination cursor did not advance');

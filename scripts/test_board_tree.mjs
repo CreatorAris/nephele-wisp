@@ -20,7 +20,12 @@ const context = { atob, URL, console, window: {}, document: {
     requested.push({ resource, options });
     let data;
     let bookmark = '-end-';
-    if (resource === 'UserResource') data = { id: '7', full_name: '画师', board_count: 2 };
+    if (resource === 'UserResource') data = { id: '7', full_name: '画师', board_count: scenario.startsWith('quick') ? 3 : 2 };
+    else if (resource === 'BoardResource') {
+        assert.equal(options.slug, '_quick_saves');
+        if (scenario === 'quick_missing') return { ok: false, status: 404 };
+        data = { type: 'board', id: '12', name: '快速收藏', url: '/artist/_quick_saves/', pin_count: 15, section_count: 0 };
+    }
     else if (resource === 'BoardsResource') {
         if (!options.bookmarks) {
             data = [{ type: 'story', id: 'all', title: 'All Pins' },
@@ -44,9 +49,10 @@ let source = await readFile(new URL('../extension/background/handlers/reference_
 source = source.replace(/^import .*;$/gm, '');
 source = 'const { withCdpTab, sleep } = globalThis.__treeMock;\n' + source;
 const { discoverBoardTree, stopBoardHarvest } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
-async function run(kind = 'profile') {
+async function run(kind = 'profile', includeQuickSaves = true) {
     const nodes = new Map();
-    const result = await discoverBoardTree({ url: pageUrl, harvest_id: 'tree', target_kind: kind }, (_type, payload) => {
+    const result = await discoverBoardTree({ url: pageUrl, harvest_id: 'tree', target_kind: kind,
+        ...(includeQuickSaves === null ? {} : { include_quick_saves: includeQuickSaves }) }, (_type, payload) => {
         for (const node of payload.nodes) nodes.set(node.key, node);
     });
     return { result, nodes };
@@ -71,6 +77,25 @@ scenario = 'missing';
 out = await run();
 assert.equal(out.result.complete, false);
 assert.match(out.nodes.get('pinterest:board:10').error, /分区/);
+scenario = 'quick';
+for (const flag of [null, false]) {
+    requested = [];
+    out = await run('profile', flag);
+    assert.equal(out.nodes.get('pinterest:profile:7').available_board_count, 2);
+    assert.ok(!out.nodes.has('pinterest:board:12'), 'Old desktops must not receive unsupported system-board URLs');
+    assert.ok(!requested.some(r => r.resource === 'BoardResource'));
+}
+out = await run();
+assert.equal(out.result.complete, true);
+assert.equal(out.nodes.get('pinterest:profile:7').available_board_count, 3);
+assert.equal(out.nodes.get('pinterest:board:12').parent_key, 'pinterest:profile:7');
+assert.equal(out.nodes.get('pinterest:board:12').url, 'https://www.pinterest.com/artist/_quick_saves/');
+scenario = 'quick_missing';
+out = await run();
+assert.equal(out.result.complete, false);
+assert.equal(out.nodes.get('pinterest:profile:7').children_complete, false);
+assert.equal(out.nodes.get('pinterest:profile:7').available_board_count, 2);
+assert.equal(out.nodes.get('pinterest:board:10').children_complete, true);
 scenario = 'normal';
 pageUrl = 'https://huaban.com/artist/';
 out = await run();

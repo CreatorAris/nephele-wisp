@@ -42,9 +42,9 @@ let source = await readFile(new URL('../extension/background/handlers/reference_
 source = source.replace(/^import .*;$/gm, '');
 source = 'const { withCdpTab, sleep } = globalThis.__boardMock;\n' + source;
 const { harvestBoard, stopBoardHarvest } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
-const run = async (max = 0) => {
+const run = async (max = 0, target = undefined) => {
     const items = [];
-    const result = await harvestBoard({ url: sourceUrl, harvest_id: 'run', max_items: max,
+    const result = await harvestBoard({ url: sourceUrl, harvest_id: 'run', max_items: max, api_target: target,
         rules: { image: 'img', title: 'h1', api: { kind: 'pinterest_board_feed' } } },
         (_type, payload) => items.push(...payload.items));
     return { result, items };
@@ -75,6 +75,29 @@ page.fetch = async url => {
 out = await run();
 assert.equal(out.items.length, 1);
 assert.equal(out.result.membership_count, 2, 'Unsupported media must retain Pin membership; tiles must not');
+page.fetch = originalFetch;
+const directTarget = { id: '999', kind: 'board', title: 'parent', expected_count: 1, direct_only: true };
+const detailIds = [];
+page.fetch = async url => {
+    const options = JSON.parse(new URL(url).searchParams.get('data')).options;
+    let data;
+    if (url.includes('BoardFeedResource')) {
+        assert.equal(options.filter_section_pins, true);
+        data = ['1', '2', '3', '4', '5', '6', 'e1_opaque'].map(id => ({ id, type: 'pin',
+            images: { orig: { url: `https://i.pinimg.com/${id}.jpg` } } }));
+    } else {
+        assert.ok(url.includes('PinResource'));
+        detailIds.push(options.id);
+        if (options.id === '5') return { ok: false, status: 503 };
+        data = { id: options.id === '6' ? '777' : options.id, board: { id: options.id === '3' ? '888' : '999' } };
+        if (options.id !== '4') data.section = options.id === '2' ? { id: '123456' } : null;
+    }
+    return { ok: true, json: async () => ({ resource_response: { status: 'success', data, bookmark: '-end-' } }) };
+};
+out = await run(0, directTarget);
+assert.deepEqual(out.items.filter(p => p.board_direct_id === '999').map(p => p.pin_id), ['1']);
+assert.deepEqual(detailIds, ['1', '2', '3', '4', '5', '6'], 'Opaque IDs must not be treated as direct pins');
+assert.equal(out.result.expected_count, 1);
 page.fetch = originalFetch;
 assert.equal((await run(3)).items.length, 3);
 await stopBoardHarvest({ harvest_id: 'run' });

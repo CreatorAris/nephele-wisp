@@ -292,9 +292,25 @@ progress events may contain `member_ids` (including Pins without supported
 images); the final response includes `membership_count`. These IDs describe
 membership, separately from the downloadable `items` and `total` counts.
 
+When section enumeration succeeded but section membership is incomplete,
+Pinterest board targets may set `direct_only: true`. Their `expected_count`
+is the board count minus its sections' counts. Wisp requests the direct-pin
+feed and checks each numeric Pin with `PinResource`: the returned Pin ID and
+board ID must match, and `section` must be explicitly null. Only then does
+the streamed item include `board_direct_id`. The desktop accepts only that
+proof in direct mode; older extensions and unavailable/ambiguous membership
+remain partial, without placing section images in the parent folder.
+
 #### `reference.discover_board_tree`
 
-Input: `{url, harvest_id, target_kind: "profile"|"board"|"section"}`.
+Input: `{url, harvest_id, target_kind: "profile"|"board"|"section", include_quick_saves?: boolean}`.
+Clients that accept the system-board URL opt in with `include_quick_saves: true`;
+omitting it or sending false preserves the tree supported by older desktops.
+Opted-in Pinterest profiles whose declared board count exceeds `BoardsResource`
+results also query `BoardResource` for the `_quick_saves` system board.
+An accessible board keeps its source ID, URL and title in the normal tree;
+an unavailable lookup leaves discovery partial. `_quick_saves` is also a
+supported direct board URL; other underscore-prefixed routes stay excluded.
 Cancellation uses `reference.board_stop` with the same handle. No DOM fallback.
 Streams `reference.board_progress {harvest_id, nodes, total, board_title}`.
 Each node is an upsert by `key` with `{key, id, site, kind, parent_key, title,
