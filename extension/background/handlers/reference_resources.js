@@ -742,81 +742,90 @@ export async function extractPageResources(payload, { sessionFactory = null } = 
  */
 export async function fetchFullImages(payload) {
     const reqItems = Array.isArray(payload?.items) ? payload.items.slice(0, 80) : [];
-    const results = [];
-    for (const it of reqItems) {
-        const url = String(it?.url || '');
-        const ingestUrl = String(it?.ingest_url || '');
-        if (!/^https?:\/\//i.test(url) || !isLocalIngestUrl(ingestUrl)) {
-            results.push({ url, ok: false, reason: 'bad_item' });
-            continue;
-        }
-        const deadline = Date.now() + 55_000;
-        let failure = { url, ok: false, reason: 'http_failed' };
-        let delivered = false;
-        let candidates = (Array.isArray(it.candidates) ? it.candidates : [])
-            .filter(c => typeof c === 'string' && /^https?:\/\//i.test(c)).slice(0, 8);
-        if (!candidates.length) candidates = _fullResCandidates(url);
-        candidates = [...new Set(candidates.filter(candidate => candidate !== url)), url];
-        const previews = new Set((Array.isArray(it.fallback_candidates) ? it.fallback_candidates : [])
-            .filter(candidate => typeof candidate === 'string' && /^https?:\/\//i.test(candidate))
-            .slice(0, 2).filter(candidate => !candidates.includes(candidate)));
-        candidates.push(...previews);
-        for (const cand of candidates) {
-            if (Date.now() >= deadline) { failure.reason = 'timeout'; break; }
-            if (cand !== url && !previews.has(cand)
-                && deadline - Date.now() <= (previews.size ? 46_000 : 38_000)) continue;
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(),
-                Math.min(cand === url ? FULL_FETCH_TIMEOUT_MS : 8000, deadline - Date.now()));
-            let buf;
-            let mime;
+    const results = new Array(reqItems.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, reqItems.length) }, async () => {
+        while (next < reqItems.length) {
+            const index = next++;
             try {
-                const huaban = /^gd-hbimg(?:-edge)?\.huaban\.com$/.test(new URL(cand).hostname);
-                let response;
-                for (let attempt = 0; attempt < 2; attempt++) {
-                    response = await fetch(cand, { credentials: 'include', signal: controller.signal });
-                    if (!huaban || attempt || ![429, 567].includes(response.status)) break;
-                    await response.body?.cancel();
-                    await sleep(1200);
-                }
-                mime = response.headers.get('content-type') || 'image/jpeg';
-                if (!response.ok) {
-                    failure = { url, ok: false, reason: `http_${response.status}`, status: response.status };
-                    continue;
-                }
-                if (!mime.toLowerCase().startsWith('image/') && !mime.toLowerCase().includes('octet-stream')) {
-                    failure = { url, ok: false, reason: 'not_image' };
-                    continue;
-                }
-                buf = await response.arrayBuffer();
-                if (!buf.byteLength) { failure.reason = 'empty'; continue; }
+                results[index] = await fetchFullImage(reqItems[index]);
             } catch (error) {
-                failure = { url, ok: false, reason: error?.name === 'AbortError' ? 'timeout' : 'fetch_failed' };
-                continue;
-            } finally { clearTimeout(timer); }
-            // Keep the same bytes for an ingest retry; do not download the CDN again.
-            for (let attempt = 0; attempt < 2 && Date.now() < deadline; attempt++) {
-                const postController = new AbortController();
-                const postTimer = setTimeout(() => postController.abort(), Math.min(10000, deadline - Date.now()));
-                try {
-                    const post = await fetch(ingestUrl, {
-                        method: 'POST', body: buf, headers: { 'Content-Type': mime }, signal: postController.signal,
-                    });
-                    if (post.ok) {
-                        results.push({ url, ok: true, used_url: cand, upgraded: cand !== url && !previews.has(cand),
-                            preview_fallback: previews.has(cand), bytes: buf.byteLength, mime });
-                        delivered = true;
-                        break;
-                    }
-                    failure = { url, ok: false, reason: `ingest_${post.status}`, status: post.status };
-                    if (post.status < 500) break;
-                } catch (error) {
-                    failure = { url, ok: false, reason: error?.name === 'AbortError' ? 'ingest_timeout' : 'ingest_failed' };
-                } finally { clearTimeout(postTimer); }
+                results[index] = { url: String(reqItems[index]?.url || ''), ok: false,
+                    reason: 'fetch_failed', message: error?.message || String(error) };
             }
-            break;
         }
-        if (!delivered) results.push(failure);
+    }));
+    return { results, ok_count: results.filter(r => r.ok).length, total: results.length };
+}
+
+async function fetchFullImage(it) {
+    const url = String(it?.url || '');
+    const ingestUrl = String(it?.ingest_url || '');
+    if (!/^https?:\/\//i.test(url) || !isLocalIngestUrl(ingestUrl)) {
+        return { url, ok: false, reason: 'bad_item' };
     }
-    return { results, ok_count: results.filter((r) => r.ok).length, total: results.length };
+    const deadline = Date.now() + 55_000;
+    let failure = { url, ok: false, reason: 'http_failed' };
+    let candidates = (Array.isArray(it.candidates) ? it.candidates : [])
+        .filter(c => typeof c === 'string' && /^https?:\/\//i.test(c)).slice(0, 8);
+    if (!candidates.length) candidates = _fullResCandidates(url);
+    candidates = [...new Set(candidates.filter(candidate => candidate !== url)), url];
+    const previews = new Set((Array.isArray(it.fallback_candidates) ? it.fallback_candidates : [])
+        .filter(candidate => typeof candidate === 'string' && /^https?:\/\//i.test(candidate))
+        .slice(0, 2).filter(candidate => !candidates.includes(candidate)));
+    candidates.push(...previews);
+    for (const cand of candidates) {
+        if (Date.now() >= deadline) { failure.reason = 'timeout'; break; }
+        if (cand !== url && !previews.has(cand)
+            && deadline - Date.now() <= (previews.size ? 46_000 : 38_000)) continue;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(),
+            Math.min(cand === url ? FULL_FETCH_TIMEOUT_MS : 8000, deadline - Date.now()));
+        let buf;
+        let mime;
+        try {
+            const huaban = /^gd-hbimg(?:-edge)?\.huaban\.com$/.test(new URL(cand).hostname);
+            let response;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                response = await fetch(cand, { credentials: 'include', signal: controller.signal });
+                if (!huaban || attempt || ![429, 567].includes(response.status)) break;
+                await response.body?.cancel();
+                await sleep(1200);
+            }
+            mime = response.headers.get('content-type') || 'image/jpeg';
+            if (!response.ok) {
+                failure = { url, ok: false, reason: `http_${response.status}`, status: response.status };
+                continue;
+            }
+            if (!mime.toLowerCase().startsWith('image/') && !mime.toLowerCase().includes('octet-stream')) {
+                failure = { url, ok: false, reason: 'not_image' };
+                continue;
+            }
+            buf = await response.arrayBuffer();
+            if (!buf.byteLength) { failure.reason = 'empty'; continue; }
+        } catch (error) {
+            failure = { url, ok: false, reason: error?.name === 'AbortError' ? 'timeout' : 'fetch_failed' };
+            continue;
+        } finally { clearTimeout(timer); }
+        // Keep the same bytes for an ingest retry; do not download the CDN again.
+        for (let attempt = 0; attempt < 2 && Date.now() < deadline; attempt++) {
+            const postController = new AbortController();
+            const postTimer = setTimeout(() => postController.abort(), Math.min(10000, deadline - Date.now()));
+            try {
+                const post = await fetch(ingestUrl, {
+                    method: 'POST', body: buf, headers: { 'Content-Type': mime }, signal: postController.signal,
+                });
+                if (post.ok) {
+                    return { url, ok: true, used_url: cand, upgraded: cand !== url && !previews.has(cand),
+                        preview_fallback: previews.has(cand), bytes: buf.byteLength, mime };
+                }
+                failure = { url, ok: false, reason: `ingest_${post.status}`, status: post.status };
+                if (post.status < 500) break;
+            } catch (error) {
+                failure = { url, ok: false, reason: error?.name === 'AbortError' ? 'ingest_timeout' : 'ingest_failed' };
+            } finally { clearTimeout(postTimer); }
+        }
+        break;
+    }
+    return failure;
 }
