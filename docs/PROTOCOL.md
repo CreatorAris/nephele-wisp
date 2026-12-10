@@ -262,6 +262,7 @@ are READ-ONLY namespaces — no DOM mutation, no form fills (writes stay in
 | Type | Direction | Purpose |
 |---|---|---|
 | `reference.fetch_pinterest` | neph → ext | scrape a Pinterest search grid |
+| `reference.fetch_google` | neph → ext | scrape a Google Images (`udm=2`) search grid (throws `CAPTCHA_REQUIRED` on verification wall) |
 | `reference.fetch_artstation` | neph → ext | scrape an ArtStation search |
 | `reference.fetch_huaban` | neph → ext | scrape a Huaban (花瓣) search |
 | `reference.extract_resources` | neph → ext | harvest a page's images as small thumbnails (full URL kept) |

@@ -34,6 +34,7 @@ import { fetchHuajiaOrders } from './handlers/orders_huajia.js';
 import { fetchPinterestReferences } from './handlers/reference_pinterest.js';
 import { fetchArtstationReferences } from './handlers/reference_artstation.js';
 import { fetchHuabanReferences } from './handlers/reference_huaban.js';
+import { fetchGoogleReferences } from './handlers/reference_google.js';
 import { extractPageResources, fetchFullImages } from './handlers/reference_resources.js';
 import { closeAllReferenceSessions } from './handlers/reference_sessions.js';
 import { harvestBoard, stopBoardHarvest, discoverBoardTree } from './handlers/reference_board.js';
@@ -280,6 +281,10 @@ function routeRequest(msg) {
             // base64 in the response. Bytes shipped per call ~500KB
             // (capped at 40 items × ~20KB base64).
             dispatchAsync(msg, fetchHuabanReferences);
+            return;
+
+        case 'reference.fetch_google':
+            dispatchAsync(msg, fetchGoogleReferences);
             return;
 
         case 'reference.extract_resources':
