@@ -285,7 +285,7 @@ function _intOpt(value, fallback) {
     return Number.isFinite(n) ? n : fallback;
 }
 
-export async function extractPageResources(payload) {
+export async function extractPageResources(payload, { sessionFactory = null } = {}) {
     const url = String(payload?.url || '').trim();
     if (!/^https?:\/\//i.test(url)) {
         const err = new Error('INVALID_PAYLOAD: url must start with http(s)');
@@ -708,6 +708,7 @@ export async function extractPageResources(payload) {
             inline_bytes: totalBytes,
             nav_timed_out: navTimedOut,
             diag: {
+                ...session.readDiagnostics,
                 passes: passStats,
                 settle,
                 scroll_rounds: scrollRounds,
@@ -722,7 +723,7 @@ export async function extractPageResources(payload) {
             attempts: (item.attempts || 0) + (filtered.indexOf(item) < cursor ? 1 : 0) }));
         for (const item of items) state.seen.add(item.url);
         return output;
-    }, { keepTab: true, owned: true, reuseTabId: state.tabId, active: false, blankFirst: settleMaxMs > 0 });
+    }, { keepTab: true, owned: true, reuseTabId: state.tabId, active: false, blankFirst: settleMaxMs > 0, sessionFactory });
     });
 }
 

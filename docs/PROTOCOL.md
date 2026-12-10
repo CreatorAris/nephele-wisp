@@ -592,6 +592,7 @@ preflight is permitted.
 | Code | Meaning |
 |---|---|
 | `AUTH_REQUIRED` | User not logged into target site |
+| `EXTENSION_CONFLICT` | Pinterest's top page is an extension page, so the top-document scripting fallback cannot read it. |
 | `RATE_LIMITED` | Per-platform cap hit |
 | `PLATFORM_COOLDOWN` | Circuit breaker active |
 | `CAPTCHA_REQUIRED` | Human verification in-page; user action needed |

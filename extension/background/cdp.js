@@ -157,14 +157,20 @@ export class CdpSession {
 
     async navigate(url, { timeoutMs = 30000 } = {}) {
         const loadWait = this._waitForLoadEvent(timeoutMs);
-        await this.send('Page.navigate', { url });
-        await loadWait;
+        try {
+            await this.send('Page.navigate', { url });
+            await loadWait.promise;
+        } catch (err) {
+            loadWait.cancel();
+            throw err;
+        }
         await stepDwell();
     }
 
     _waitForLoadEvent(timeoutMs) {
-        return new Promise((resolve, reject) => {
-            let settled = false;
+        let cleanup = () => {};
+        let settled = false;
+        const promise = new Promise((resolve, reject) => {
             const listener = (src, method) => {
                 if (settled || src.tabId !== this.tabId) return;
                 if (method === 'Page.loadEventFired') {
@@ -179,12 +185,20 @@ export class CdpSession {
                 cleanup();
                 reject(new Error(`TIMEOUT: page load ${timeoutMs}ms`));
             }, timeoutMs);
-            const cleanup = () => {
+            cleanup = () => {
                 clearTimeout(timer);
                 chrome.debugger.onEvent.removeListener(listener);
             };
             chrome.debugger.onEvent.addListener(listener);
         });
+        return {
+            promise,
+            cancel: () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+            },
+        };
     }
 
     // ── Queries ───────────────────────────────────────────────────
@@ -747,12 +761,12 @@ export async function sweepOrphanTabs() {
 // debugger attaches, so whether an event is seen becomes a coin flip — the
 // resource extractor measured the same page settling at 2.0s or 3.7s run to
 // run depending on which side of the race it landed.
-export async function withCdpTab(initialUrl, fn, { keepTab = false, active = false, blankFirst = false, reuseTabId = null, owned = false } = {}) {
+export async function withCdpTab(initialUrl, fn, { keepTab = false, active = false, blankFirst = false, reuseTabId = null, owned = false, sessionFactory = null } = {}) {
     const tab = reuseTabId === null
         ? await createTabEnsuringWindow(blankFirst ? 'about:blank' : initialUrl, active)
         : await chrome.tabs.get(reuseTabId);
     try { await _ledgerAdd(tab.id, initialUrl); } catch (_) { /* ledger is best-effort */ }
-    const session = new CdpSession(tab.id);
+    const session = sessionFactory ? sessionFactory(tab.id) : new CdpSession(tab.id);
     try {
         await session.attach();
         // Background tabs (active:false) are throttled by Chrome: rAF pauses

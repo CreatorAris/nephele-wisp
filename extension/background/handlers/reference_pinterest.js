@@ -1,7 +1,8 @@
 import { extractPageResources } from './reference_resources.js';
+import { PinterestSession } from './pinterest_session.js';
 
-async function extractPinterestPage(payload) {
-    const result = await extractPageResources(payload);
+async function extractPinterestPage(payload, sessionFactory) {
+    const result = await extractPageResources(payload, { sessionFactory });
     return { ...result, items: result.items.map(item => ({ ...item, thumb_url: item.url, large_url: item.url })) };
 }
 /*
@@ -57,10 +58,18 @@ async function waitForPinterestOrigin(session, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
         try {
-            const ok = await session.evaluateFn(() =>
-                location.hostname.includes('pinterest.') && document.readyState !== 'loading');
+            const ok = await session.evaluateFn(() => {
+                if (document.readyState === 'loading') return false;
+                if (/\/(login|signin)(\/|$)/i.test(location.pathname)) return 'AUTH_REQUIRED';
+                if (/^(security verification|captcha)$/i.test(document.title.trim())) return 'CAPTCHA_REQUIRED';
+                return /(^|\.)pinterest\.com$/.test(location.hostname);
+            });
+            if (typeof ok === 'string') throw Object.assign(new Error(ok), { code: ok });
             if (ok === true) return true;
-        } catch (_) { /* navigation in flight — retry */ }
+        } catch (error) {
+            if (error.code) throw error;
+            // Navigation can replace the execution context between polls.
+        }
         await sleep(300);
     }
     return false;
@@ -125,7 +134,8 @@ async function tryApiExtraction(session, query, maxItems, rounds, continuation =
             }
             return { status: 200, items: collect, bookmark };
         }, [query, maxItems, 1, continuation]);
-    } catch (_) {
+    } catch (error) {
+        if (error.code) throw error;
         return null; // context died / eval refused — DOM fallback decides
     }
 
@@ -184,14 +194,16 @@ export async function fetchPinterestReferences(payload) {
         parseInt(payload?.scroll_rounds, 10) || DEFAULT_SCROLL_ROUNDS));
 
     const url = SEARCH_URL_BASE + encodeURIComponent(query);
+    const deadline = Date.now() + 40_000;
+    const sessionFactory = tabId => new PinterestSession(tabId, deadline);
 
     if (typeof payload?.continuation === 'string') {
-        return await extractPinterestPage({ ...payload, url, max_items: maxItems });
+        return await extractPinterestPage({ ...payload, url, max_items: maxItems }, sessionFactory);
     }
     return await withCdpTab(url, async (session) => {
         const api = await tryApiExtraction(session, query, maxItems, scrollRounds, payload?.continuation);
-        if (api) return { ...api, total: api.items.length, final_url: await session.getUrl(), query };
+        if (api) return { ...api, total: api.items.length, final_url: await session.getUrl(), query, diag: session.readDiagnostics };
         if (payload?.continuation) throw Object.assign(new Error('TIMEOUT: bookmark request failed'), { code: 'TIMEOUT' });
-        return await extractPinterestPage({ url, max_items: maxItems, scroll_rounds: 2, budget_ms: 20_000, nav_timeout_ms: 5_000, settle_max_ms: 2_000 });
-    }, { keepTab: false, active: false });
+        return await extractPinterestPage({ url, max_items: maxItems, scroll_rounds: 2, budget_ms: 20_000, nav_timeout_ms: 5_000, settle_max_ms: 2_000 }, sessionFactory);
+    }, { keepTab: false, active: false, sessionFactory });
 }
