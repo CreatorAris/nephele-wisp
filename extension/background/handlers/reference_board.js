@@ -888,3 +888,253 @@ function _sameBoard(a, b) {
         return false;
     }
 }
+
+const _PIN_RESERVED_FIRST_SEGMENTS = [
+    'pin', 'pins', 'search', 'ideas', 'today', 'settings', 'business',
+    'news_hub', 'login', 'signup', 'categories', 'discover', 'topics',
+    'following', '_created', 'videos', 'shop', '_saved', 'resource',
+];
+
+async function _waitForHostReady(session, hostSuffix, timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        try {
+            const state = await session.evaluateFn((suffix) => {
+                if (document.readyState === 'loading') return false;
+                const title = (document.title || '').trim();
+                const bodyText = (document.body && document.body.innerText || '').slice(0, 600);
+                if (/^(security verification|captcha)$/i.test(title)
+                    || /安全验证|人机验证|完成验证后继续/.test(title + ' ' + bodyText)) {
+                    return 'CAPTCHA_REQUIRED';
+                }
+                if (/\/(login|signin)(\/|$)/i.test(location.pathname)) return 'AUTH_REQUIRED';
+                return location.hostname === suffix || location.hostname.endsWith('.' + suffix);
+            }, [hostSuffix]);
+            if (typeof state === 'string') throw Object.assign(new Error(state), { code: state });
+            if (state === true) return true;
+        } catch (e) {
+            if (e && e.code) throw e;
+        }
+        await pumpBoardFrame(session);
+        await sleep(300);
+    }
+    return false;
+}
+
+/**
+ * reference.search_boards — search human-curated boards on Pinterest or Huaban.
+ *
+ * Payload: { site: 'pinterest' | 'huaban', query: string, limit?: number }
+ * Returns: { site, query, boards: [{ id, url, title, item_count, curator, cover_url }] }
+ */
+export async function searchBoards(payload) {
+    const site = String(payload?.site || '').trim().toLowerCase();
+    const query = String(payload?.query || '').trim();
+    const limit = Math.min(30, Math.max(1, parseInt(payload?.limit, 10) || 12));
+    if (!query || (site !== 'pinterest' && site !== 'huaban')) {
+        const err = new Error('INVALID_PAYLOAD: site (pinterest|huaban) and query are required');
+        err.code = 'INVALID_PAYLOAD';
+        throw err;
+    }
+
+    if (site === 'pinterest') {
+        const searchUrl = `https://www.pinterest.com/search/boards/?q=${encodeURIComponent(query)}`;
+        return await withCdpTab(searchUrl, async (session) => {
+            const landed = await _waitForHostReady(session, 'pinterest.com', 12_000);
+            if (!landed) throw Object.assign(new Error('DOM_NOT_FOUND'), { code: 'DOM_NOT_FOUND' });
+
+            let boards = await session.evaluateAsyncFn(async (q, cap) => {
+                try {
+                    const m = document.documentElement.outerHTML.match(/"appVersion"\s*:\s*"([0-9a-f]{6,})"/);
+                    const appVersion = (m && m[1]) || '';
+                    const sourceUrl = '/search/boards/?q=' + encodeURIComponent(q);
+                    const data = JSON.stringify({
+                        options: { query: q, scope: 'boards', rs: 'typed' },
+                        context: {},
+                    });
+                    const headers = {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Accept': 'application/json, text/javascript, */*, q=0.01',
+                        'x-pinterest-pws-handler': 'www/search/[scope].js',
+                        'x-pinterest-appstate': 'active',
+                        'x-pinterest-source-url': sourceUrl,
+                    };
+                    if (appVersion) headers['X-APP-VERSION'] = appVersion;
+                    const resp = await fetch(
+                        `/resource/BaseSearchResource/get/?source_url=${encodeURIComponent(sourceUrl)}&data=${encodeURIComponent(data)}`,
+                        { credentials: 'include', headers },
+                    );
+                    if (resp.status !== 200) return null;
+                    const json = await resp.json();
+                    const results = (((json || {}).resource_response || {}).data || {}).results || [];
+                    const out = [];
+                    for (const b of results) {
+                        if (!b || (b.type && b.type !== 'board')) continue;
+                        let rel = b.url || '';
+                        if (!rel && b.owner?.username && b.slug) {
+                            rel = `/${b.owner.username}/${b.slug}/`;
+                        }
+                        if (!rel) continue;
+                        let absUrl = '';
+                        try { absUrl = new URL(rel, location.origin).href; } catch (_) { continue; }
+                        const title = String(b.name || b.title || '').trim();
+                        if (!title) continue;
+                        out.push({
+                            id: String(b.id || ''),
+                            url: absUrl,
+                            title,
+                            item_count: Number(b.pin_count || 0),
+                            curator: String((b.owner && (b.owner.username || b.owner.full_name)) || ''),
+                            cover_url: String(b.image_cover_hd_url || b.image_cover_url || ''),
+                        });
+                        if (out.length >= cap) break;
+                    }
+                    return out.length ? out : null;
+                } catch (_) {
+                    return null;
+                }
+            }, [query, limit]).catch(() => null);
+
+            if (!boards || !boards.length) {
+                await pumpBoardFrame(session);
+                await sleep(900);
+                await session.evaluateFn(() => window.scrollBy(0, window.innerHeight * 0.7)).catch(() => {});
+                await pumpBoardFrame(session);
+                await sleep(700);
+                boards = await session.evaluateFn((reserved, cap) => {
+                    const bad = new Set(reserved);
+                    const seen = new Set();
+                    const out = [];
+                    for (const a of document.querySelectorAll('a[href]')) {
+                        let u;
+                        try { u = new URL(a.getAttribute('href'), location.origin); } catch (_) { continue; }
+                        if (!/(^|\.)pinterest\.com$/i.test(u.hostname)) continue;
+                        const segs = u.pathname.split('/').filter(Boolean);
+                        if (segs.length !== 2 || bad.has(segs[0].toLowerCase())) continue;
+                        const norm = `${u.origin}/${segs[0]}/${segs[1]}/`;
+                        if (seen.has(norm)) continue;
+                        const card = a.closest('[data-test-id],[role="listitem"],div') || a;
+                        const rawText = (a.innerText || card.innerText || '').trim();
+                        const lines = rawText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                        const title = lines[0] || decodeURIComponent(segs[1]).replace(/[-_]+/g, ' ');
+                        if (!title) continue;
+                        let count = 0;
+                        const cm = rawText.match(/(\d[\d,]*)\s*(?:Pins?|pins?|张|图)/);
+                        if (cm) count = parseInt(cm[1].replace(/,/g, ''), 10) || 0;
+                        const img = card.querySelector('img');
+                        seen.add(norm);
+                        out.push({
+                            id: '',
+                            url: norm,
+                            title,
+                            item_count: count,
+                            curator: decodeURIComponent(segs[0]),
+                            cover_url: (img && (img.currentSrc || img.src)) || '',
+                        });
+                        if (out.length >= cap) break;
+                    }
+                    return out;
+                }, [_PIN_RESERVED_FIRST_SEGMENTS, limit]).catch(() => []);
+            }
+
+            return { site: 'pinterest', query, boards: boards || [] };
+        }, { keepTab: false, active: false });
+    }
+
+    // site === 'huaban'
+    const searchUrl = `https://huaban.com/search?q=${encodeURIComponent(query)}&type=board`;
+    return await withCdpTab(searchUrl, async (session) => {
+        const landed = await _waitForHostReady(session, 'huaban.com', 12_000);
+        if (!landed) throw Object.assign(new Error('DOM_NOT_FOUND'), { code: 'DOM_NOT_FOUND' });
+
+        let boards = await session.evaluateAsyncFn(async (q, cap) => {
+            const endpoints = [
+                `/v3/search/boards?q=${encodeURIComponent(q)}&limit=${cap}&page=1&sort=all`,
+                `/v3/search?q=${encodeURIComponent(q)}&type=board&limit=${cap}&page=1`,
+            ];
+            for (const ep of endpoints) {
+                try {
+                    const resp = await fetch(ep, {
+                        credentials: 'include',
+                        headers: { Accept: 'application/json' },
+                    });
+                    if (resp.status !== 200) continue;
+                    const json = await resp.json();
+                    const list = (json && (json.boards || json.items || (json.data && json.data.boards))) || [];
+                    if (!Array.isArray(list) || !list.length) continue;
+                    const out = [];
+                    for (const b of list) {
+                        const bid = b && (b.board_id || b.id);
+                        if (!bid) continue;
+                        const title = String(b.title || '').trim();
+                        if (!title) continue;
+                        let cover = '';
+                        const pins = Array.isArray(b.pins) ? b.pins : [];
+                        if (pins[0]?.file?.key) cover = `https://gd-hbimg.huaban.com/${pins[0].file.key}_fw480webp`;
+                        else if (b.cover?.file?.key) cover = `https://gd-hbimg.huaban.com/${b.cover.file.key}_fw480webp`;
+                        out.push({
+                            id: String(bid),
+                            url: `https://huaban.com/boards/${bid}`,
+                            title,
+                            item_count: Number(b.pin_count || 0),
+                            curator: String((b.user && (b.user.username || b.user.urlname)) || ''),
+                            cover_url: cover,
+                        });
+                        if (out.length >= cap) break;
+                    }
+                    if (out.length) return out;
+                } catch (_) {
+                    // Try next endpoint or fall back to DOM walk.
+                }
+            }
+            return null;
+        }, [query, limit]).catch(() => null);
+
+        if (!boards || !boards.length) {
+            await pumpBoardFrame(session);
+            await sleep(900);
+            await session.evaluateFn(() => window.scrollBy(0, window.innerHeight * 0.6)).catch(() => {});
+            await pumpBoardFrame(session);
+            await sleep(600);
+            boards = await session.evaluateFn((cap) => {
+                const seen = new Set();
+                const out = [];
+                for (const a of document.querySelectorAll('a[href*="/boards/"]')) {
+                    const href = a.getAttribute('href') || '';
+                    const m = href.match(/\/boards\/(\d+)/);
+                    if (!m) continue;
+                    const bid = m[1];
+                    if (seen.has(bid)) continue;
+                    let card = a;
+                    for (let p = a.parentElement, d = 0; p && d < 6; p = p.parentElement, d++) {
+                        const pt = (p.innerText || '').trim();
+                        if (/\d+\s*采集/.test(pt) && pt.length < 240) {
+                            card = p;
+                            break;
+                        }
+                    }
+                    const rawText = (a.innerText || card.innerText || '').trim();
+                    const lines = rawText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                    const title = lines.find(l => !/^\d+\s*(采集|粉丝)?$/.test(l) && !/^\d+\s*(天|周|个?月|年)前更新$/.test(l) && l !== '原创') || `花瓣画板 #${bid}`;
+                    let count = 0;
+                    const cm = rawText.match(/(\d+)\s*采集/);
+                    if (cm) count = parseInt(cm[1], 10) || 0;
+                    const img = card.querySelector('img');
+                    seen.add(bid);
+                    out.push({
+                        id: bid,
+                        url: `https://huaban.com/boards/${bid}`,
+                        title,
+                        item_count: count,
+                        curator: '',
+                        cover_url: (img && (img.currentSrc || img.src)) || '',
+                    });
+                    if (out.length >= cap) break;
+                }
+                return out;
+            }, [limit]).catch(() => []);
+        }
+
+        return { site: 'huaban', query, boards: boards || [] };
+    }, { keepTab: false, active: false });
+}

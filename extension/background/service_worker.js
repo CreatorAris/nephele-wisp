@@ -37,7 +37,7 @@ import { fetchHuabanReferences } from './handlers/reference_huaban.js';
 import { fetchGoogleReferences } from './handlers/reference_google.js';
 import { extractPageResources, fetchFullImages } from './handlers/reference_resources.js';
 import { closeAllReferenceSessions } from './handlers/reference_sessions.js';
-import { harvestBoard, stopBoardHarvest, discoverBoardTree } from './handlers/reference_board.js';
+import { harvestBoard, stopBoardHarvest, discoverBoardTree, searchBoards } from './handlers/reference_board.js';
 import { readPage, interactPage } from './handlers/browser_read.js';
 import { capturePage } from './handlers/browser_capture.js';
 import { installClipSurfaces } from './clip.js';
@@ -326,6 +326,10 @@ function routeRequest(msg) {
             // notices at its next round and finishes normally, so everything
             // already collected still lands.
             dispatchAsync(msg, stopBoardHarvest);
+            return;
+
+        case 'reference.search_boards':
+            dispatchAsync(msg, searchBoards);
             return;
 
         case 'browser.read_page':
