@@ -16,6 +16,9 @@ await assert.rejects(withReferenceSession({ continuation: second.continuation },
 await assert.rejects(withReferenceSession({ continuation: second.continuation }, 'https://test.invalid/a', async () => { throw Error('timeout'); }), /timeout/);
 assert.ok((await withReferenceSession({ continuation: second.continuation }, 'https://test.invalid/a', run)).continuation);
 
+assert.deepEqual(removed, [777, 777, 777], 'every batch must close its own page');
+removed.length = 0;
+
 let navCalls = 0;
 let tabSerial = 0;
 let pool = [];
@@ -59,7 +62,9 @@ assert.equal(b.items.length, 20);
 pool = [...Array.from({ length: 57 }, (_, i) => img(i)), img(60), img(61), img(62)];
 const c = await extractPageResources({ ...params, continuation: b.continuation });
 assert.equal(c.items.length, 3, '57 old images must not consume next-batch slots');
-assert.equal(navCalls, 1, 'continuation must reuse the original page');
+assert.equal(navCalls, 3, 'each batch reopens the page');
+assert.deepEqual(removed, [1, 2, 3], 'no page may stay open after its batch');
+assert.equal(tabs.size, 0);
 assert.equal(new Set([...a.items, ...b.items, ...c.items].map(item => item.url)).size, 63);
 gate = 'AUTH_REQUIRED';
 await assert.rejects(extractPageResources({ ...params, continuation: c.continuation }), /AUTH_REQUIRED/);
@@ -67,7 +72,7 @@ gate = '';
 pool = [img(63)];
 const d = await extractPageResources({ ...params, continuation: c.continuation });
 assert.equal(d.items.length, 1, 'login failure must retain continuation');
-console.log('Reference session and retained-page continuation: passed (40/20/3, one navigation).');
+console.log('Reference session and retained-page continuation: passed (40/20/3, page closed after every batch).');
 
 let scrolls = 0;
 const originalEvaluate = session.evaluateFn;
@@ -82,6 +87,12 @@ const failed2 = await extractPageResources({ ...params, continuation: failed1.co
 const beforeResume = scrolls;
 await extractPageResources({ ...params, continuation: failed2.continuation, scroll_rounds: 1 });
 assert.ok(scrolls > beforeResume, 'permanently failing visible image must not block scrolling');
+assert.ok(scrolls - beforeResume > 1, 'a reopened page must scroll back past the earlier rounds');
+assert.equal(tabs.size, 0);
+gate = 'AUTH_REQUIRED';
+await assert.rejects(extractPageResources({ ...params, url: 'https://x.com/other' }), /AUTH_REQUIRED/);
+gate = '';
+assert.equal(tabs.size, 0, 'a failed first batch must close its page too');
 
 pool = Array.from({ length: 40 }, (_, i) => img(1000 + i));
 globalThis.fetch = async () => new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/jpeg' } });

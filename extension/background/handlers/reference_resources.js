@@ -312,7 +312,8 @@ export async function extractPageResources(payload, { sessionFactory = null } = 
 
     return await withReferenceSession(payload, url, async (state) => {
     const resuming = state.tabId !== null;
-    const deadline = Date.now() + Math.min(50_000, Number(payload?.budget_ms) || 50_000);
+    const budgetMs = Math.min(50_000, Number(payload?.budget_ms) || 50_000);
+    const deadline = Date.now() + budgetMs;
     return await withCdpTab(url, async (session, tab) => {
         state.tabId = tab.id;
         let navTimedOut = false;
@@ -366,7 +367,12 @@ export async function extractPageResources(payload, { sessionFactory = null } = 
             glimpses.push(...(rows || []));
         };
         await capture();
-        for (let i = 0; i < (state.pending.some(item => (item.attempts || 0) < 2) ? 0 : scrollRounds); i++) {
+        // A reopened page starts at the top: first scroll back to where the earlier
+        // batches stopped (at most half the budget), then take this batch's rounds.
+        const advance = state.pending.some(item => (item.attempts || 0) < 2) ? 0 : scrollRounds;
+        const catchUp = advance ? state.scrolled : 0;
+        for (let i = 0; i < catchUp + advance; i++) {
+            if (i < catchUp && Date.now() > deadline - budgetMs / 2) { i = catchUp - 1; continue; }
             await session.evaluateFn(() => {
                 window.scrollBy(0, window.innerHeight * 0.9);
             });
@@ -374,6 +380,8 @@ export async function extractPageResources(payload, { sessionFactory = null } = 
             await sleep(650 + Math.floor(Math.random() * 450));
             await capture();
         }
+
+        state.scrolled += advance;
 
         // Scrolling is what triggers lazy loaders, so settle AFTER it: the
         // census must see whatever the last scroll kicked off.

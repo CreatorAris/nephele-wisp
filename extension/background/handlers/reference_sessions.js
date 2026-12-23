@@ -1,6 +1,7 @@
 import { closeOwnedCdpTab } from '../cdp.js';
 
-// Owned background pages survive between bounded reference batches.
+// Progress survives between bounded reference batches; the page itself does not.
+// Each batch closes its tab, and the next one reopens the URL and scrolls back.
 const sessions = new Map();
 const TTL_MS = 15 * 60 * 1000;
 const MAX_SESSIONS = 16;
@@ -10,9 +11,12 @@ function failure(code) {
 }
 async function close(id, state) {
     sessions.delete(id);
-    if (state.tabId !== null) {
-        await closeOwnedCdpTab(state.tabId);
-    }
+    await closePage(state);
+}
+async function closePage(state) {
+    const tabId = state.tabId;
+    state.tabId = null;
+    if (tabId !== null) await closeOwnedCdpTab(tabId);
 }
 
 export async function withReferenceSession(payload, url, run) {
@@ -31,7 +35,7 @@ export async function withReferenceSession(payload, url, run) {
             await close(...oldest);
         }
         state = { id: crypto.randomUUID(), url, tabId: null, touched: now,
-            revision: 0, pending: [], seen: new Set(), busy: false, lastToken: null, lastResult: null };
+            revision: 0, scrolled: 0, pending: [], seen: new Set(), busy: false, lastToken: null, lastResult: null };
         sessions.set(state.id, state);
     }
     if (state.busy) throw failure('BUSY');
@@ -47,9 +51,6 @@ export async function withReferenceSession(payload, url, run) {
         result.stop_reason = !result.has_more ? 'page_limit' : result.items?.length ? '' : 'no_new_results';
         state.lastToken = token;
         state.lastResult = result;
-        // Nothing left to page through: release the tab now rather than
-        // letting it (and, on a windowless Edge, the hidden window created
-        // for it) sit until the 15-minute sweep.
         if (!result.has_more) await close(state.id, state);
         return result;
     } catch (error) {
@@ -57,8 +58,11 @@ export async function withReferenceSession(payload, url, run) {
             await close(state.id, state);
             throw failure('SESSION_EXPIRED');
         }
+        // No token was ever handed out, so nothing can resume this one.
+        if (state.revision === 0) await close(state.id, state);
         throw error;
     } finally {
+        await closePage(state);
         state.busy = false;
     }
 }

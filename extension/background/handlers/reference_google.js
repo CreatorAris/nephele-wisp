@@ -101,12 +101,15 @@ export async function fetchGoogleReferences(payload) {
                 await sleep(300);
             }
 
-            for (let i = 0; i < scrollRounds && Date.now() < deadline - 3_000; i++) {
+            // A reopened page starts at the top: also cover what earlier batches scrolled.
+            const rounds = state.pending.length >= maxItems ? 0 : state.scrolled + scrollRounds;
+            for (let i = 0; i < rounds && Date.now() < deadline - 3_000; i++) {
                 try {
                     await session.evaluateFn(() => window.scrollBy({ top: Math.max(600, window.innerHeight * 0.9), behavior: 'instant' }));
                 } catch (_) {}
                 await sleep(450 + Math.floor(Math.random() * 250));
             }
+            state.scrolled = Math.max(state.scrolled, rounds);
             await preActionDelay(120, 220);
 
             const extracted = await session.evaluateFn(() => {
@@ -119,6 +122,7 @@ export async function fetchGoogleReferences(payload) {
                     .replace(/\\u0026/gi, '&')
                     .replace(/\\u002f/gi, '/')
                     .replace(/\\u003f/gi, '?')
+                    .replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
                     .replace(/\\\//g, '/');
 
                 const scriptText = Array.from(document.scripts || [])
@@ -127,7 +131,10 @@ export async function fetchGoogleReferences(payload) {
                     .join('\n');
 
                 const byTbn = new Map();
-                const pairRe = /\["(https:\/\/encrypted-tbn0\.gstatic\.com\/images\?[^"\\]+)",(\d+),(\d+)\],\s*\["(https?:\/\/[^"\\]+)",(\d+),(\d+)\]/g;
+                // Google writes = and & as \u003d and \u0026, so a URL may hold backslash
+                // escapes. Excluding them dropped every original with a query string
+                // (Instagram, Facebook, DeviantArt, Reddit, ...).
+                const pairRe = /\["(https:\/\/encrypted-tbn0\.gstatic\.com\/images\?(?:[^"\\]|\\.)+)",(\d+),(\d+)\],\s*\["(https?:\/\/(?:[^"\\]|\\.)+)",(\d+),(\d+)\]/g;
                 for (const m of scriptText.matchAll(pairRe)) {
                     const tbnUrl = unesc(m[1]);
                     const fullUrl = unesc(m[4]);
@@ -147,8 +154,9 @@ export async function fetchGoogleReferences(payload) {
                         docMetaCache.set(docid, null);
                         return null;
                     }
-                    const win = scriptText.slice(Math.max(0, idx - 200), idx + 1800);
-                    const tupleRe = /\["(https?:\/\/[^"\\]+)",(\d+),(\d+)\]/g;
+                    // The original follows its docid; looking before it returns the previous result.
+                    const win = scriptText.slice(idx, idx + 1800);
+                    const tupleRe = /\["(https?:\/\/(?:[^"\\]|\\.)+)",(\d+),(\d+)\]/g;
                     let best = null;
                     for (const m of win.matchAll(tupleRe)) {
                         const u = unesc(m[1]);
