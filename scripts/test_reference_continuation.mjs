@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { withReferenceSession } from '../extension/background/handlers/reference_sessions.js';
+import { assertPageOpened } from '../extension/background/cdp.js';
 
 const tabs = new Map();
 const removed = [];
@@ -43,6 +44,7 @@ globalThis.__referenceMock = {
         return fn(session, { id });
     },
     isLocalIngestUrl: () => true,
+    assertPageOpened,
     sleep: async () => {}, preActionDelay: async () => {}, withReferenceSession,
 };
 globalThis.fetch = async () => new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'image/jpeg' } });
@@ -50,7 +52,7 @@ globalThis.createImageBitmap = async () => ({ width: 640, height: 480, close() {
 globalThis.OffscreenCanvas = class { getContext() { return { drawImage() {} }; } async convertToBlob() { return new Blob([new Uint8Array(10)]); } };
 let source = await readFile(new URL('../extension/background/handlers/reference_resources.js', import.meta.url), 'utf8');
 source = source.replace(/^import .*;$/gm, '');
-source = 'const { withCdpTab, isLocalIngestUrl, sleep, preActionDelay, withReferenceSession } = globalThis.__referenceMock;\n' + source;
+source = 'const { withCdpTab, isLocalIngestUrl, assertPageOpened, sleep, preActionDelay, withReferenceSession } = globalThis.__referenceMock;\n' + source;
 const { extractPageResources } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 const img = id => ({ url: `https://pbs.twimg.com/media/${id}?format=jpg`, width: 640, height: 480, source_type: 'img', alt: `pose ${id}` });
 pool = Array.from({ length: 60 }, (_, i) => img(i));
@@ -93,6 +95,15 @@ gate = 'AUTH_REQUIRED';
 await assert.rejects(extractPageResources({ ...params, url: 'https://x.com/other' }), /AUTH_REQUIRED/);
 gate = '';
 assert.equal(tabs.size, 0, 'a failed first batch must close its page too');
+
+const realUrl = session.getUrl;
+session.getUrl = async () => 'chrome-error://chromewebdata/';
+await assert.rejects(extractPageResources({ ...params, url: 'https://x.com/offline' }), e => e.code === 'NETWORK_ERROR' && /page unreachable/.test(e.message));
+session.getUrl = async () => 'about:blank';
+await assert.rejects(extractPageResources({ ...params, url: 'https://x.com/stalled' }), e => e.code === 'TIMEOUT');
+session.getUrl = realUrl;
+assert.equal(tabs.size, 0, 'an unreachable site must close its page');
+console.log('Unreachable and stalled pages are reported as failures, not empty results.');
 
 pool = Array.from({ length: 40 }, (_, i) => img(1000 + i));
 globalThis.fetch = async () => new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/jpeg' } });

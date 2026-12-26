@@ -1,5 +1,7 @@
-import { CdpSession } from '../cdp.js';
+import { CdpSession, pageUnreachable } from '../cdp.js';
 import { sleep } from '../humanize.js';
+
+const PINTEREST_HOST = /(^|\.)pinterest\.com$/;
 
 function failure(code, message) {
     return Object.assign(new Error(`${code}: ${message}`), { code });
@@ -45,7 +47,7 @@ export class PinterestSession extends CdpSession {
                     if (Date.now() >= this.deadline) throw failure('TIMEOUT', 'Pinterest read budget exhausted');
                     const url = new URL(tab.url || 'about:blank');
                     this.readDiagnostics.top_origin = url.origin;
-                    if (url.protocol !== 'https:' || !/(^|\.)pinterest\.com$/.test(url.hostname)) {
+                    if (url.protocol !== 'https:' || !PINTEREST_HOST.test(url.hostname)) {
                         const code = url.protocol === 'chrome-extension:' ? 'EXTENSION_CONFLICT' : 'SITE_BLOCKED';
                         throw failure(code, 'Pinterest search left the expected website');
                     }
@@ -63,7 +65,9 @@ export class PinterestSession extends CdpSession {
                     });
                     if (!result || result.error) throw failure('SCRIPT_FAILED', 'Pinterest page script failed');
                     return result.result;
-                })(),
+                })().catch(error => {
+                    throw /showing error page/i.test(error?.message) ? pageUnreachable() : error;
+                }),
                 new Promise((_, reject) => {
                     timer = setTimeout(() => reject(failure('TIMEOUT', 'Pinterest read budget exhausted')), remaining);
                 }),

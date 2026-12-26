@@ -59,6 +59,7 @@ async function waitForPinterestOrigin(session, timeoutMs) {
     while (Date.now() < deadline) {
         try {
             const ok = await session.evaluateFn(() => {
+                if (location.protocol === 'chrome-error:') return null;
                 if (document.readyState === 'loading') return false;
                 if (/\/(login|signin)(\/|$)/i.test(location.pathname)) return 'AUTH_REQUIRED';
                 if (/^(security verification|captcha)$/i.test(document.title.trim())) return 'CAPTCHA_REQUIRED';
@@ -66,6 +67,9 @@ async function waitForPinterestOrigin(session, timeoutMs) {
             });
             if (typeof ok === 'string') throw Object.assign(new Error(ok), { code: ok });
             if (ok === true) return true;
+            // The site did not open. The page walk that follows opens it once more and
+            // reports the failure if that attempt ends the same way.
+            if (ok === null) return false;
         } catch (error) {
             if (error.code) throw error;
             // Navigation can replace the execution context between polls.

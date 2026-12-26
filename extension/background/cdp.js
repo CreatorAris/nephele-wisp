@@ -800,6 +800,18 @@ export async function withCdpTab(initialUrl, fn, { keepTab = false, active = fal
 // Error classification (maps thrown errors to PROTOCOL.md codes)
 // ──────────────────────────────────────────────────────────────────
 
+export function pageUnreachable() {
+    return Object.assign(new Error('NETWORK_ERROR: page unreachable'), { code: 'NETWORK_ERROR' });
+}
+
+// The site never opened: the tab shows the browser's own error page, or never left
+// about:blank. Readers find no images there, which used to be reported as an empty
+// search. The desktop matches on "page unreachable".
+export function assertPageOpened(url) {
+    if (/^(chrome|edge)-error:/.test(url || '')) throw pageUnreachable();
+    if (url === 'about:blank') throw Object.assign(new Error('TIMEOUT: page never started loading'), { code: 'TIMEOUT' });
+}
+
 export function classifyCdpError(err) {
     const msg = (err && err.message) || String(err);
     if (msg.startsWith('DOM_NOT_FOUND')) return 'DOM_NOT_FOUND';

@@ -10,7 +10,7 @@
  * challenge, returns CAPTCHA_REQUIRED immediately so the desktop falls back to
  * Baidu and informs the user honestly.
  */
-import { withCdpTab } from '../cdp.js';
+import { withCdpTab, assertPageOpened, pageUnreachable } from '../cdp.js';
 import { sleep, preActionDelay } from '../humanize.js';
 import { withReferenceSession } from './reference_sessions.js';
 
@@ -83,6 +83,7 @@ export async function fetchGoogleReferences(payload) {
             while (Date.now() < waitDeadline) {
                 try {
                     const status = await session.evaluateFn(() => {
+                        if (location.protocol === 'chrome-error:') return 'NETWORK_ERROR';
                         if (location.pathname.startsWith('/sorry')) return 'CAPTCHA_REQUIRED';
                         if (document.querySelector('form#captcha-form, #recaptcha')) {
                             const hasTiles = document.querySelectorAll('[data-lpage], a[href*="/imgres?"]').length > 0;
@@ -94,6 +95,7 @@ export async function fetchGoogleReferences(payload) {
                     if (status === 'CAPTCHA_REQUIRED') {
                         throw Object.assign(new Error('Google requires human verification in browser'), { code: 'CAPTCHA_REQUIRED' });
                     }
+                    if (status === 'NETWORK_ERROR') throw pageUnreachable();
                     if (status === 'READY') break;
                 } catch (err) {
                     if (err?.code) throw err;
@@ -253,6 +255,8 @@ export async function fetchGoogleReferences(payload) {
 
                 return { gate: '', items: out, final_url: location.href, page_title: document.title || '' };
             });
+
+            if (!extracted?.items?.length && !extracted?.gate) assertPageOpened(extracted?.final_url);
 
             if (extracted?.gate === 'CAPTCHA_REQUIRED') {
                 if (!resuming && state.tabId != null) {

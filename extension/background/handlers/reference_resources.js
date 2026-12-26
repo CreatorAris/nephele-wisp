@@ -9,7 +9,7 @@
  * Native Messaging frames are capped at 1 MB, so bytes are capped per item
  * and per response. Oversized or blocked images are reported explicitly.
  */
-import { withCdpTab, isLocalIngestUrl } from '../cdp.js';
+import { withCdpTab, isLocalIngestUrl, assertPageOpened } from '../cdp.js';
 import { sleep, preActionDelay } from '../humanize.js';
 import { withReferenceSession } from './reference_sessions.js';
 
@@ -344,6 +344,9 @@ export async function extractPageResources(payload, { sessionFactory = null } = 
             // handle; the flag below keeps the slow-load fact observable.
             navTimedOut = true;
         }
+        // about:blank here can still turn into a slow page; the check after collection decides.
+        const landed = await session.getUrl().catch(() => '');
+        if (landed !== 'about:blank') assertPageOpened(landed);
 
         // Do NOT add session.pumpFrame() here. It was tried (2026-08-20) on
         // the theory that Chrome parks rAF in background tabs and starves
@@ -541,6 +544,7 @@ export async function extractPageResources(payload, { sessionFactory = null } = 
         const passStats = collected?.stats || {};
 
         const finalUrl = await session.getUrl();
+        assertPageOpened(finalUrl);
         // Why the page yielded nothing matters more than that it did: a wall
         // reported as "extract_failed" sends people hunting for stale
         // selectors. EdgeOne's interstitial (huaban; markers verified
@@ -558,6 +562,10 @@ export async function extractPageResources(payload, { sessionFactory = null } = 
             const hasArt = [...document.images].some(img => img.naturalWidth >= 160 && img.naturalHeight >= 160);
             const widget = [...document.querySelectorAll('iframe[src*="geetest"], iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com/captcha"], .geetest_holder, .geetest_panel')].some(visible);
             if (widget && !hasArt) return 'CAPTCHA_REQUIRED';
+            // The site's own refusal page (小红书 300012, 花瓣 405). 花瓣's carries
+            // illustrations that would otherwise be returned as results.
+            if ((/(^|\.)xiaohongshu\.com$/.test(location.hostname) && location.pathname.startsWith('/website-login/error'))
+                || (/(^|\.)huaban\.com$/.test(location.hostname) && document.title.startsWith('出错了'))) return 'SITE_BLOCKED';
             if (['Tencent Cloud EdgeOne', 'Security Verification', '正在验证连接安全性', '验证完成后'].some(m => text.includes(m))) return 'CAPTCHA_REQUIRED';
             if (/\/(login|signin)(\/|$)/i.test(location.pathname)
                 || [...document.querySelectorAll('.login-container, .login-modal, [data-testid="login-modal"]')].some(visible)
